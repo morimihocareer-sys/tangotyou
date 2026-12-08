@@ -5,24 +5,36 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -30,23 +42,31 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.example.tangotyou.ui.theme.TangoTyouTheme
 import org.json.JSONArray
@@ -56,6 +76,14 @@ import java.util.Random
 
 private const val MAX_DECK_FILES = 10
 private const val MAX_CARDS_PER_DECK = 50
+
+private const val MAX_FILE_NAME_LENGTH = 20
+private const val MAX_WORD_LENGTH = 50
+private const val MAX_MEANING_LENGTH = 100
+private const val MAX_MEMO_LENGTH = 100
+
+private val IconVividBlue = Color(0xFF1259FF)
+private val IconDeepBlue = Color(0xFF0A43CC)
 
 enum class CardStatus(val label: String) {
     LEARNED("定着"),
@@ -110,7 +138,18 @@ data class DeckFile(
     val cards: List<FlashCard>
 )
 
+private data class SavedStudySession(
+    val deckFileName: String,
+    val deckTitle: String,
+    val selection: StudySelection,
+    val cards: List<FlashCard>,
+    val currentIndex: Int,
+    val isAnswerShown: Boolean,
+    val memos: Map<Int, String>
+)
+
 private enum class AppScreen {
+    Start,
     Menu,
     DeckDetail,
     Study
@@ -119,6 +158,7 @@ private enum class AppScreen {
 private const val DECK_PREFIX = "deck_"
 private const val DECK_SUFFIX = ".json"
 private const val LEGACY_SAMPLE_FILE = "deck_sample_it.json"
+private const val STUDY_SESSION_FILE = "study_session_state.json"
 
 private fun saveDeckToStorage(context: Context, deck: DeckFile) {
     val cardsArray = JSONArray()
@@ -162,13 +202,14 @@ private fun parseDeckFile(file: File): DeckFile? {
         val root = JSONObject(raw)
         val title = root.optString("title", file.nameWithoutExtension.removePrefix(DECK_PREFIX))
             .ifBlank { "無題の単語帳" }
+            .take(MAX_FILE_NAME_LENGTH)
         val cardsArray = root.optJSONArray("cards") ?: JSONArray()
         val cards = mutableListOf<FlashCard>()
         val limit = minOf(cardsArray.length(), MAX_CARDS_PER_DECK)
         for (i in 0 until limit) {
             val obj = cardsArray.optJSONObject(i) ?: continue
-            val term = obj.optString("term", "")
-            val meaning = obj.optString("meaning", "")
+            val term = obj.optString("term", "").take(MAX_WORD_LENGTH)
+            val meaning = obj.optString("meaning", "").take(MAX_MEANING_LENGTH)
             val rawStatus = if (obj.has("status")) obj.optString("status") else null
             val legacyLearned = if (obj.has("isLearned")) obj.optBoolean("isLearned") else null
             val status = CardStatus.fromStorage(rawStatus, legacyLearned)
@@ -215,8 +256,158 @@ private fun loadAllDecksFromStorage(context: Context): List<DeckFile> {
     return existingFiles.mapNotNull { parseDeckFile(it) }.take(MAX_DECK_FILES)
 }
 
+private fun saveStudySessionToStorage(context: Context, session: SavedStudySession) {
+    try {
+        val statusesArr = JSONArray().apply {
+            CardStatus.entries.forEach { st ->
+                if (st in session.selection.statuses) put(st.name)
+            }
+        }
+        val selectionObj = JSONObject().apply {
+            put("allCards", session.selection.allCards)
+            put("statuses", statusesArr)
+            put("order", session.selection.order.name)
+            put("sessionSeed", session.selection.sessionSeed)
+        }
+        val cardsArr = JSONArray().apply {
+            session.cards.forEach { card ->
+                val cardStatusesArr = JSONArray().apply {
+                    CardStatus.entries.forEach { st ->
+                        if (st in card.effectiveStatuses()) put(st.name)
+                    }
+                }
+                put(
+                    JSONObject().apply {
+                        put("term", card.term)
+                        put("meaning", card.meaning)
+                        put("status", card.status.name)
+                        put("statuses", cardStatusesArr)
+                    }
+                )
+            }
+        }
+        val memosArr = JSONArray().apply {
+            session.memos.forEach { (idx, text) ->
+                if (text.isNotBlank()) {
+                    put(
+                        JSONObject().apply {
+                            put("index", idx)
+                            put("text", text.take(MAX_MEMO_LENGTH))
+                        }
+                    )
+                }
+            }
+        }
+        val root = JSONObject().apply {
+            put("deckFileName", session.deckFileName)
+            put("deckTitle", session.deckTitle)
+            put("selection", selectionObj)
+            put("cards", cardsArr)
+            put("currentIndex", session.currentIndex)
+            put("isAnswerShown", session.isAnswerShown)
+            put("memos", memosArr)
+        }
+        File(context.filesDir, STUDY_SESSION_FILE).writeText(root.toString(), Charsets.UTF_8)
+    } catch (_: Exception) {
+    }
+}
+
+private fun clearStudySessionFromStorage(context: Context) {
+    val file = File(context.filesDir, STUDY_SESSION_FILE)
+    if (file.exists()) {
+        file.delete()
+    }
+}
+
+private fun loadSavedStudySession(context: Context): SavedStudySession? {
+    val file = File(context.filesDir, STUDY_SESSION_FILE)
+    if (!file.exists()) return null
+    return try {
+        val root = JSONObject(file.readText(Charsets.UTF_8))
+        val deckFileName = root.optString("deckFileName", "")
+        val deckTitle = root.optString("deckTitle", "単語帳").take(MAX_FILE_NAME_LENGTH)
+        val selectionObj = root.optJSONObject("selection") ?: return null
+        val allCards = selectionObj.optBoolean("allCards", false)
+        val statuses = mutableSetOf<CardStatus>()
+        val statusesArr = selectionObj.optJSONArray("statuses")
+        if (statusesArr != null) {
+            for (i in 0 until statusesArr.length()) {
+                val sName = statusesArr.optString(i, "")
+                CardStatus.entries.find { it.name == sName }?.let { statuses.add(it) }
+            }
+        }
+        val orderName = selectionObj.optString("order", StudyOrder.REGISTERED.name)
+        val order = StudyOrder.entries.find { it.name == orderName } ?: StudyOrder.REGISTERED
+        val seed = selectionObj.optInt("sessionSeed", 0)
+        val selection = StudySelection(
+            allCards = allCards,
+            statuses = statuses,
+            order = order,
+            sessionSeed = seed
+        )
+
+        val cardsArr = root.optJSONArray("cards") ?: JSONArray()
+        val cards = mutableListOf<FlashCard>()
+        for (i in 0 until cardsArr.length()) {
+            val cObj = cardsArr.optJSONObject(i) ?: continue
+            val term = cObj.optString("term", "").take(MAX_WORD_LENGTH)
+            val meaning = cObj.optString("meaning", "").take(MAX_MEANING_LENGTH)
+            val status = CardStatus.fromStorage(cObj.optString("status", null))
+            val cStatuses = mutableSetOf<CardStatus>()
+            val cStatusesArr = cObj.optJSONArray("statuses")
+            if (cStatusesArr != null) {
+                for (j in 0 until cStatusesArr.length()) {
+                    val sName = cStatusesArr.optString(j, "")
+                    CardStatus.entries.find { it.name == sName }?.let { cStatuses.add(it) }
+                }
+            }
+            if (cStatuses.isEmpty()) cStatuses.add(status)
+            if (term.isNotBlank() && meaning.isNotBlank()) {
+                cards.add(
+                    FlashCard(
+                        term = term,
+                        meaning = meaning,
+                        status = status,
+                        selectedStatuses = cStatuses
+                    )
+                )
+            }
+        }
+
+        if (deckFileName.isBlank() || cards.isEmpty()) return null
+
+        val currentIndex = root.optInt("currentIndex", 0).coerceIn(0, cards.lastIndex)
+        val isAnswerShown = root.optBoolean("isAnswerShown", false)
+
+        val memosMap = mutableMapOf<Int, String>()
+        val memosArr = root.optJSONArray("memos")
+        if (memosArr != null) {
+            for (i in 0 until memosArr.length()) {
+                val mObj = memosArr.optJSONObject(i) ?: continue
+                val mIdx = mObj.optInt("index", -1)
+                val mText = mObj.optString("text", "").take(MAX_MEMO_LENGTH)
+                if (mIdx >= 0 && mText.isNotBlank()) {
+                    memosMap[mIdx] = mText
+                }
+            }
+        }
+
+        SavedStudySession(
+            deckFileName = deckFileName,
+            deckTitle = deckTitle,
+            selection = selection,
+            cards = cards,
+            currentIndex = currentIndex,
+            isAnswerShown = isAnswerShown,
+            memos = memosMap
+        )
+    } catch (_: Exception) {
+        null
+    }
+}
+
 private fun createNewDeckFile(context: Context, title: String): DeckFile {
-    val cleanTitle = title.trim().ifBlank { "新しい単語帳" }
+    val cleanTitle = title.trim().take(MAX_FILE_NAME_LENGTH).ifBlank { "新しい単語帳" }
     val safeSlug = cleanTitle
         .lowercase()
         .replace(Regex("[^a-z0-9]+"), "_")
@@ -279,23 +470,100 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
+private fun TitleButterflyMark(
+    modifier: Modifier = Modifier,
+    tint: Color = Color.White
+) {
+    Canvas(modifier = modifier.size(104.dp)) {
+        val w = size.width
+        val h = size.height
+
+        val leftUpperWing = Path().apply {
+            moveTo(w * 0.45f, h * 0.50f)
+            cubicTo(w * 0.22f, h * 0.16f, w * 0.02f, h * 0.26f, w * 0.12f, h * 0.52f)
+            cubicTo(w * 0.18f, h * 0.64f, w * 0.35f, h * 0.59f, w * 0.45f, h * 0.53f)
+            close()
+        }
+        val leftLowerWing = Path().apply {
+            moveTo(w * 0.45f, h * 0.54f)
+            cubicTo(w * 0.22f, h * 0.60f, w * 0.15f, h * 0.82f, w * 0.30f, h * 0.86f)
+            cubicTo(w * 0.40f, h * 0.88f, w * 0.44f, h * 0.70f, w * 0.45f, h * 0.56f)
+            close()
+        }
+        val rightUpperWing = Path().apply {
+            moveTo(w * 0.49f, h * 0.50f)
+            cubicTo(w * 0.72f, h * 0.16f, w * 0.92f, h * 0.26f, w * 0.82f, h * 0.52f)
+            cubicTo(w * 0.76f, h * 0.64f, w * 0.59f, h * 0.59f, w * 0.49f, h * 0.53f)
+            close()
+        }
+        val rightLowerWing = Path().apply {
+            moveTo(w * 0.49f, h * 0.54f)
+            cubicTo(w * 0.72f, h * 0.60f, w * 0.79f, h * 0.82f, w * 0.64f, h * 0.86f)
+            cubicTo(w * 0.54f, h * 0.88f, w * 0.50f, h * 0.70f, w * 0.49f, h * 0.56f)
+            close()
+        }
+
+        drawPath(leftUpperWing, color = tint)
+        drawPath(leftLowerWing, color = tint)
+        drawPath(rightUpperWing, color = tint)
+        drawPath(rightLowerWing, color = tint)
+
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.47f, h * 0.49f),
+            end = Offset(w * 0.36f, h * 0.31f),
+            strokeWidth = w * 0.036f,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.48f, h * 0.49f),
+            end = Offset(w * 0.59f, h * 0.31f),
+            strokeWidth = w * 0.036f,
+            cap = StrokeCap.Round
+        )
+
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.82f, h * 0.23f),
+            end = Offset(w * 0.90f, h * 0.11f),
+            strokeWidth = w * 0.052f,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.91f, h * 0.30f),
+            end = Offset(w * 0.98f, h * 0.20f),
+            strokeWidth = w * 0.052f,
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+@Composable
 fun FlashCardApp(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val decksState = remember { mutableStateOf(loadAllDecksFromStorage(context)) }
     val decks = decksState.value
 
-    var selectedFileName by remember { mutableStateOf<String?>(decks.firstOrNull()?.fileName) }
-    var currentScreen by remember { mutableStateOf(AppScreen.Menu) }
+    var savedSession by remember { mutableStateOf(loadSavedStudySession(context)) }
+    var selectedFileName by remember {
+        mutableStateOf(savedSession?.deckFileName ?: decks.firstOrNull()?.fileName)
+    }
+    var currentScreen by remember { mutableStateOf(AppScreen.Start) }
 
     var selectedStatuses by remember { mutableStateOf(setOf(CardStatus.WEAK)) }
     var selectedOrder by remember { mutableStateOf(StudyOrder.REGISTERED) }
+    var finishReviewStatuses by remember { mutableStateOf(setOf(CardStatus.WEAK)) }
     var sessionCounter by remember { mutableIntStateOf(0) }
     var activeStudySelection by remember { mutableStateOf(StudySelection(allCards = true)) }
     var sessionCards by remember { mutableStateOf<List<FlashCard>>(emptyList()) }
+    val sessionMemos = remember { mutableStateMapOf<Int, String>() }
 
     var currentIndex by remember { mutableIntStateOf(0) }
     var isAnswerShown by remember { mutableStateOf(false) }
     var isFinished by remember { mutableStateOf(false) }
+    var memoDialogIndex by remember { mutableStateOf<Int?>(null) }
 
     var showCreateDeckDialog by remember { mutableStateOf(false) }
     var editingDeckFileName by remember { mutableStateOf<String?>(null) }
@@ -303,6 +571,7 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
 
     var showAddCardDialog by remember { mutableStateOf(false) }
     var editingCardIndex by remember { mutableStateOf<Int?>(null) }
+    var editingStudyCard by remember { mutableStateOf<FlashCard?>(null) }
     var deletingCardIndex by remember { mutableStateOf<Int?>(null) }
     var limitMessage by remember { mutableStateOf<String?>(null) }
 
@@ -310,6 +579,45 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
     val allCards = activeDeck?.cards.orEmpty()
     val isDeckLimitReached = decks.size >= MAX_DECK_FILES
     val isCardLimitReached = allCards.size >= MAX_CARDS_PER_DECK
+
+    fun buildCurrentSavedSession(): SavedStudySession? {
+        val deck = activeDeck ?: return null
+        if (currentScreen != AppScreen.Study || isFinished || sessionCards.isEmpty()) return null
+        val safeIdx = currentIndex.coerceIn(0, sessionCards.lastIndex)
+        return SavedStudySession(
+            deckFileName = deck.fileName,
+            deckTitle = deck.title,
+            selection = activeStudySelection,
+            cards = sessionCards,
+            currentIndex = safeIdx,
+            isAnswerShown = isAnswerShown,
+            memos = sessionMemos.toMap()
+        )
+    }
+
+    fun persistCurrentStudyProgress() {
+        val session = buildCurrentSavedSession() ?: return
+        saveStudySessionToStorage(context, session)
+        savedSession = session
+    }
+
+    LaunchedEffect(
+        currentScreen,
+        isFinished,
+        sessionCards,
+        currentIndex,
+        isAnswerShown,
+        sessionMemos.size
+    ) {
+        if (currentScreen == AppScreen.Study) {
+            if (isFinished || sessionCards.isEmpty()) {
+                clearStudySessionFromStorage(context)
+                savedSession = null
+            } else {
+                persistCurrentStudyProgress()
+            }
+        }
+    }
 
     fun latestCardFor(target: FlashCard): FlashCard {
         return allCards.find { it.term == target.term && it.meaning == target.meaning } ?: target
@@ -330,7 +638,7 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
         decksState.value = updatedDecks
     }
 
-    fun moveCard(fromIndex: Int, toIndex: Int): Int {
+    fun reorderCard(fromIndex: Int, toIndex: Int): Int {
         if (fromIndex !in allCards.indices || toIndex !in allCards.indices || fromIndex == toIndex) {
             return fromIndex
         }
@@ -342,7 +650,7 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
     }
 
     fun updateDeckTitle(targetFileName: String, newTitle: String) {
-        val cleanTitle = newTitle.trim().ifBlank { return }
+        val cleanTitle = newTitle.trim().take(MAX_FILE_NAME_LENGTH).ifBlank { return }
         val updatedDecks = decks.map { deck ->
             if (deck.fileName == targetFileName) {
                 val updatedDeck = deck.copy(title = cleanTitle)
@@ -368,22 +676,97 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
             order = order,
             sessionSeed = sessionCounter
         )
+        val builtCards = buildStudyCards(allCards, selection)
         activeStudySelection = selection
-        sessionCards = buildStudyCards(allCards, selection)
+        sessionCards = builtCards
+        sessionMemos.clear()
         currentIndex = 0
         isAnswerShown = false
         isFinished = false
+        memoDialogIndex = null
+        editingStudyCard = null
+        currentScreen = AppScreen.Study
+
+        if (builtCards.isNotEmpty() && activeDeck != null) {
+            val newSession = SavedStudySession(
+                deckFileName = activeDeck.fileName,
+                deckTitle = activeDeck.title,
+                selection = selection,
+                cards = builtCards,
+                currentIndex = 0,
+                isAnswerShown = false,
+                memos = emptyMap()
+            )
+            saveStudySessionToStorage(context, newSession)
+            savedSession = newSession
+        } else {
+            clearStudySessionFromStorage(context)
+            savedSession = null
+        }
+    }
+
+    fun resumeSavedSession(saved: SavedStudySession) {
+        selectedFileName = saved.deckFileName
+        activeStudySelection = saved.selection
+        sessionCards = saved.cards
+        sessionMemos.clear()
+        saved.memos.forEach { (idx, text) ->
+            if (idx in saved.cards.indices && text.isNotBlank()) {
+                sessionMemos[idx] = text.take(MAX_MEMO_LENGTH)
+            }
+        }
+        currentIndex = saved.currentIndex.coerceIn(0, (saved.cards.size - 1).coerceAtLeast(0))
+        isAnswerShown = saved.isAnswerShown
+        isFinished = false
+        memoDialogIndex = null
+        editingStudyCard = null
         currentScreen = AppScreen.Study
     }
 
+    fun startFromBeginning() {
+        clearStudySessionFromStorage(context)
+        savedSession = null
+        currentScreen = AppScreen.Menu
+    }
+
     fun restartCurrentStudy() {
+        clearStudySessionFromStorage(context)
+        savedSession = null
         sessionCounter += 1
         val selection = activeStudySelection.copy(sessionSeed = sessionCounter)
+        val builtCards = buildStudyCards(allCards, selection)
         activeStudySelection = selection
-        sessionCards = buildStudyCards(allCards, selection)
+        sessionCards = builtCards
+        sessionMemos.clear()
         currentIndex = 0
         isAnswerShown = false
         isFinished = false
+        memoDialogIndex = null
+        editingStudyCard = null
+
+        if (builtCards.isNotEmpty() && activeDeck != null) {
+            val restarted = SavedStudySession(
+                deckFileName = activeDeck.fileName,
+                deckTitle = activeDeck.title,
+                selection = selection,
+                cards = builtCards,
+                currentIndex = 0,
+                isAnswerShown = false,
+                memos = emptyMap()
+            )
+            saveStudySessionToStorage(context, restarted)
+            savedSession = restarted
+        }
+    }
+
+    fun moveToPreviousStudyCard() {
+        val safeIndex = currentIndex.coerceIn(0, (sessionCards.size - 1).coerceAtLeast(0))
+        if (safeIndex > 0) {
+            currentIndex = safeIndex - 1
+            isAnswerShown = false
+            isFinished = false
+            persistCurrentStudyProgress()
+        }
     }
 
     fun moveToNextStudyCard() {
@@ -391,8 +774,22 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
         if (safeIndex + 1 < sessionCards.size) {
             currentIndex = safeIndex + 1
             isAnswerShown = false
+            persistCurrentStudyProgress()
         } else {
+            val initialReviewSet = CardStatus.entries.filter { st ->
+                allCards.any { st in it.effectiveStatuses() }
+            }.let { available ->
+                when {
+                    CardStatus.WEAK in available -> setOf(CardStatus.WEAK)
+                    CardStatus.UNLEARNED in available -> setOf(CardStatus.UNLEARNED)
+                    available.isNotEmpty() -> setOf(available.first())
+                    else -> emptySet()
+                }
+            }
+            finishReviewStatuses = initialReviewSet
             isFinished = true
+            clearStudySessionFromStorage(context)
+            savedSession = null
         }
     }
 
@@ -414,11 +811,82 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
         updateActiveDeckCards(updatedCards)
     }
 
+    val activeMemoIdx = memoDialogIndex
+    val activeMemoCard = activeMemoIdx?.let { idx -> sessionCards.getOrNull(idx)?.let { latestCardFor(it) } }
+    if (activeMemoIdx != null && activeMemoCard != null) {
+        StudyMemoDialog(
+            card = activeMemoCard,
+            isAnswerShown = isAnswerShown,
+            initialMemo = sessionMemos[activeMemoIdx].orEmpty(),
+            onDismiss = { memoDialogIndex = null },
+            onSave = { memoText ->
+                val trimmed = memoText.trimEnd()
+                if (trimmed.isEmpty()) {
+                    sessionMemos.remove(activeMemoIdx)
+                } else {
+                    sessionMemos[activeMemoIdx] = trimmed.take(MAX_MEMO_LENGTH)
+                }
+                memoDialogIndex = null
+                persistCurrentStudyProgress()
+            }
+        )
+    }
+
+    val studyEditTarget = editingStudyCard
+    if (studyEditTarget != null) {
+        val resolvedStudyCard = latestCardFor(studyEditTarget)
+        val deckIndex = allCards.indexOfFirst {
+            it.term == resolvedStudyCard.term && it.meaning == resolvedStudyCard.meaning
+        }
+        val activeSessionIdx = currentIndex.coerceIn(0, (sessionCards.size - 1).coerceAtLeast(0))
+
+        EditCardDialog(
+            initialCard = resolvedStudyCard,
+            currentIndex = if (deckIndex >= 0) deckIndex else activeSessionIdx,
+            totalCount = if (deckIndex >= 0) allCards.size else sessionCards.size,
+            onMoveUp = {},
+            onMoveDown = {},
+            showReorderButtons = false,
+            onDismiss = { editingStudyCard = null },
+            onSave = { newTerm, newMeaning, newStatusSet ->
+                val cleanTerm = newTerm.trim().take(MAX_WORD_LENGTH)
+                val cleanMeaning = newMeaning.trim().take(MAX_MEANING_LENGTH)
+                val primaryStatus = newStatusSet.firstOrNull() ?: CardStatus.UNLEARNED
+                val updatedCard = resolvedStudyCard.copy(
+                    term = cleanTerm,
+                    meaning = cleanMeaning,
+                    status = primaryStatus,
+                    selectedStatuses = newStatusSet
+                )
+
+                if (deckIndex >= 0) {
+                    val updatedCards = allCards.mapIndexed { idx, card ->
+                        if (idx == deckIndex) updatedCard else card
+                    }
+                    updateActiveDeckCards(updatedCards)
+                }
+
+                if (activeSessionIdx in sessionCards.indices) {
+                    sessionCards = sessionCards.mapIndexed { idx, card ->
+                        if (idx == activeSessionIdx) updatedCard else card
+                    }
+                }
+
+                editingStudyCard = null
+                persistCurrentStudyProgress()
+            }
+        )
+    }
+
     if (limitMessage != null) {
         AlertDialog(
             onDismissRequest = { limitMessage = null },
             title = { Text("作成上限のお知らせ") },
-            text = { Text(limitMessage.orEmpty()) },
+            text = {
+                Box(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(limitMessage.orEmpty())
+                }
+            },
             confirmButton = {
                 Button(onClick = { limitMessage = null }) {
                     Text("OK")
@@ -502,8 +970,8 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
                     limitMessage = "1ファイルあたりの単語は最大${MAX_CARDS_PER_DECK}語まで登録できます。"
                 } else {
                     val updatedCards = allCards + FlashCard(
-                        term = term.trim(),
-                        meaning = meaning.trim(),
+                        term = term.trim().take(MAX_WORD_LENGTH),
+                        meaning = meaning.trim().take(MAX_MEANING_LENGTH),
                         status = CardStatus.UNLEARNED,
                         selectedStatuses = setOf(CardStatus.UNLEARNED)
                     )
@@ -523,12 +991,12 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
             totalCount = allCards.size,
             onMoveUp = {
                 if (editIdx > 0) {
-                    editingCardIndex = moveCard(editIdx, editIdx - 1)
+                    editingCardIndex = reorderCard(editIdx, editIdx - 1)
                 }
             },
             onMoveDown = {
                 if (editIdx < allCards.lastIndex) {
-                    editingCardIndex = moveCard(editIdx, editIdx + 1)
+                    editingCardIndex = reorderCard(editIdx, editIdx + 1)
                 }
             },
             onDismiss = { editingCardIndex = null },
@@ -537,8 +1005,8 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
                 val updatedCards = allCards.mapIndexed { idx, card ->
                     if (idx == editIdx) {
                         card.copy(
-                            term = newTerm.trim(),
-                            meaning = newMeaning.trim(),
+                            term = newTerm.trim().take(MAX_WORD_LENGTH),
+                            meaning = newMeaning.trim().take(MAX_MEANING_LENGTH),
                             status = primaryStatus,
                             selectedStatuses = newStatusSet
                         )
@@ -579,6 +1047,129 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
     }
 
     when (currentScreen) {
+        AppScreen.Start -> {
+            val currentSaved = savedSession
+            Column(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(IconVividBlue)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 24.dp, vertical = 24.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "単語",
+                        fontSize = 84.sp,
+                        lineHeight = 92.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color.White
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    TitleButterflyMark(
+                        modifier = Modifier.size(104.dp),
+                        tint = Color.White
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(44.dp))
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = Color.White
+                        ),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "中断中の学習データ",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = IconVividBlue
+                            )
+                            if (currentSaved != null) {
+                                Text(
+                                    text = "${currentSaved.deckTitle}（${currentSaved.currentIndex + 1} / ${currentSaved.cards.size} 問目）",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF111827)
+                                )
+                                Text(
+                                    text = currentSaved.selection.title(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF4B5563)
+                                )
+                            } else {
+                                Text(
+                                    text = "保存された途中データはありません",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color(0xFF4B5563)
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            if (currentSaved != null) {
+                                resumeSavedSession(currentSaved)
+                            }
+                        },
+                        enabled = currentSaved != null,
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White,
+                            contentColor = IconVividBlue,
+                            disabledContainerColor = Color.White.copy(alpha = 0.35f),
+                            disabledContentColor = Color.White.copy(alpha = 0.7f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                    ) {
+                        Text(
+                            text = "つづきから",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { startFromBeginning() },
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.5.dp, Color.White),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = IconDeepBlue.copy(alpha = 0.45f),
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                    ) {
+                        Text(
+                            text = "はじめから",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+
         AppScreen.Menu -> {
             Column(
                 modifier = modifier
@@ -586,11 +1177,35 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    text = "単語帳",
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "単語",
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        TitleButterflyMark(
+                            modifier = Modifier.size(44.dp),
+                            tint = MaterialTheme.colorScheme.onBackground
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { currentScreen = AppScreen.Start },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "↩ タイトル画面",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
 
                 Button(
                     onClick = {
@@ -695,294 +1310,371 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
                 allCards.count { it.matchesFilter(selectedStatuses) }
             }
 
-            Column(
+            val density = LocalDensity.current
+            val fallbackCardHeightPx = with(density) { 104.dp.toPx() }
+            val itemSpacingPx = with(density) { 10.dp.toPx() }
+
+            var draggingSourceIndex by remember { mutableStateOf<Int?>(null) }
+            var draggingTargetIndex by remember { mutableStateOf<Int?>(null) }
+            var totalDragY by remember { mutableFloatStateOf(0f) }
+            val itemHeightsPx = remember { mutableStateMapOf<Int, Float>() }
+
+            fun computeTargetIndex(sourceIdx: Int, cumulativeY: Float): Int {
+                var target = sourceIdx
+                if (cumulativeY > 0f) {
+                    var threshold = 0f
+                    var idx = sourceIdx
+                    while (idx < allCards.lastIndex) {
+                        val nextHeight = itemHeightsPx[idx + 1] ?: fallbackCardHeightPx
+                        val step = nextHeight + itemSpacingPx
+                        threshold += step * 0.55f
+                        if (cumulativeY >= threshold) {
+                            target = idx + 1
+                            idx += 1
+                            threshold += step * 0.45f
+                        } else {
+                            break
+                        }
+                    }
+                } else if (cumulativeY < 0f) {
+                    val absY = -cumulativeY
+                    var threshold = 0f
+                    var idx = sourceIdx
+                    while (idx > 0) {
+                        val prevHeight = itemHeightsPx[idx - 1] ?: fallbackCardHeightPx
+                        val step = prevHeight + itemSpacingPx
+                        threshold += step * 0.55f
+                        if (absY >= threshold) {
+                            target = idx - 1
+                            idx -= 1
+                            threshold += step * 0.45f
+                        } else {
+                            break
+                        }
+                    }
+                }
+                return target
+            }
+
+            LazyColumn(
                 modifier = modifier
                     .fillMaxSize()
-                    .padding(16.dp),
+                    .padding(horizontal = 16.dp),
+                userScrollEnabled = draggingSourceIndex == null,
+                contentPadding = PaddingValues(vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Start,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TextButton(onClick = { currentScreen = AppScreen.Menu }) {
-                        Text("← ファイル選択")
-                    }
-                }
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                item(key = "back_button") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Start,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = activeDeck.title,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "${allCards.size}/${MAX_CARDS_PER_DECK}語（定着:${learnedCount} / 未定着:${unlearnedCount} / 要復習:${weakCount}）",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                }
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "ステータス絞り込み（複数選択可）:",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            CardStatus.entries.forEach { status ->
-                                val isSelected = status in selectedStatuses
-                                FilterChip(
-                                    selected = isSelected,
-                                    onClick = {
-                                        selectedStatuses = if (isSelected) {
-                                            selectedStatuses - status
-                                        } else {
-                                            selectedStatuses + status
-                                        }
-                                    },
-                                    label = { Text("${status.label}（${countFor(status)}）") },
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        OutlinedButton(
+                            onClick = { currentScreen = AppScreen.Menu },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         ) {
                             Text(
-                                text = "出題順:",
+                                text = "↩ ファイル選択",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
+                }
+
+                item(key = "deck_header") {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = activeDeck.title,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${allCards.size}/${MAX_CARDS_PER_DECK}語（定着:${learnedCount} / 未定着:${unlearnedCount} / 要復習:${weakCount}）",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                }
+
+                item(key = "study_filter_card") {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "ステータス絞り込み（複数選択可）:",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Bold
                             )
-                            StudyOrder.entries.forEach { order ->
-                                FilterChip(
-                                    selected = selectedOrder == order,
-                                    onClick = { selectedOrder = order },
-                                    label = { Text(order.label) }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                CardStatus.entries.forEach { status ->
+                                    val isSelected = status in selectedStatuses
+                                    FilterChip(
+                                        selected = isSelected,
+                                        onClick = {
+                                            selectedStatuses = if (isSelected) {
+                                                selectedStatuses - status
+                                            } else {
+                                                selectedStatuses + status
+                                            }
+                                        },
+                                        label = { Text("${status.label}（${countFor(status)}）") },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "出題順:",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold
                                 )
-                            }
-                        }
-
-                        val chosenLabel = if (selectedStatuses.isEmpty()) {
-                            "未選択"
-                        } else {
-                            selectedStatuses.joinToString("・") { it.label }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = {
-                                    startStudy(
-                                        allCardsMode = false,
-                                        statuses = selectedStatuses,
-                                        order = selectedOrder
+                                StudyOrder.entries.forEach { order ->
+                                    FilterChip(
+                                        selected = selectedOrder == order,
+                                        onClick = { selectedOrder = order },
+                                        label = { Text(order.label) }
                                     )
-                                },
-                                enabled = selectedStatuses.isNotEmpty() && matchedBySelectionCount > 0,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("${chosenLabel}（${matchedBySelectionCount}）")
+                                }
                             }
 
-                            OutlinedButton(
-                                onClick = {
-                                    startStudy(
-                                        allCardsMode = true,
-                                        statuses = emptySet(),
-                                        order = selectedOrder
-                                    )
-                                },
-                                enabled = allCards.isNotEmpty(),
-                                modifier = Modifier.weight(1f)
+                            val chosenLabel = if (selectedStatuses.isEmpty()) {
+                                "未選択"
+                            } else {
+                                selectedStatuses.joinToString("・") { it.label }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("全単語（${allCards.size}）")
+                                Button(
+                                    onClick = {
+                                        startStudy(
+                                            allCardsMode = false,
+                                            statuses = selectedStatuses,
+                                            order = selectedOrder
+                                        )
+                                    },
+                                    enabled = selectedStatuses.isNotEmpty() && matchedBySelectionCount > 0,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("${chosenLabel}（${matchedBySelectionCount}）")
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        startStudy(
+                                            allCardsMode = true,
+                                            statuses = emptySet(),
+                                            order = selectedOrder
+                                        )
+                                    },
+                                    enabled = allCards.isNotEmpty(),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("全単語（${allCards.size}）")
+                                }
                             }
                         }
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "登録単語一覧（${allCards.size}/${MAX_CARDS_PER_DECK}件）",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Button(
-                        onClick = {
-                            if (isCardLimitReached) {
-                                limitMessage = "1ファイルあたりの単語は最大${MAX_CARDS_PER_DECK}語まで登録できます。"
-                            } else {
-                                showAddCardDialog = true
-                            }
-                        }
+                item(key = "card_list_header") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("+ 追加")
+                        Text(
+                            text = "登録単語一覧（${allCards.size}/${MAX_CARDS_PER_DECK}件）",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Button(
+                            onClick = {
+                                if (isCardLimitReached) {
+                                    limitMessage = "1ファイルあたりの単語は最大${MAX_CARDS_PER_DECK}語まで登録できます。"
+                                } else {
+                                    showAddCardDialog = true
+                                }
+                            }
+                        ) {
+                            Text("+ 追加")
+                        }
                     }
                 }
 
                 if (allCards.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "まだ単語がありません。一覧の「+ 追加」から登録してください。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            textAlign = TextAlign.Center
-                        )
+                    item(key = "empty_cards_hint") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 48.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "まだ単語がありません。一覧の「+ 追加」から登録してください。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
                 } else {
-                    val stepPx = with(LocalDensity.current) { 72.dp.toPx() }
-                    var draggedIndex by remember { mutableStateOf<Int?>(null) }
-                    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+                    itemsIndexed(
+                        items = allCards,
+                        key = { index, card -> "${index}_${card.term}_${card.meaning.hashCode()}" }
+                    ) { index, card ->
+                        val isDraggingThis = draggingSourceIndex == index
+                        val srcIdx = draggingSourceIndex
+                        val tgtIdx = draggingTargetIndex
+                        val currentIndexState by rememberUpdatedState(index)
 
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        itemsIndexed(
-                            items = allCards,
-                            key = { _, card -> "${card.term}_${card.meaning}_${card.hashCode()}" }
-                        ) { index, card ->
-                            val isDragging = draggedIndex == index
-                            val currentIndexState by rememberUpdatedState(index)
-                            val totalCardsState by rememberUpdatedState(allCards.size)
+                        val previewShiftY = if (!isDraggingThis && srcIdx != null && tgtIdx != null) {
+                            val sourceHeight = (itemHeightsPx[srcIdx] ?: fallbackCardHeightPx) + itemSpacingPx
+                            when {
+                                srcIdx < tgtIdx && index in (srcIdx + 1)..tgtIdx -> -sourceHeight
+                                srcIdx > tgtIdx && index in tgtIdx until srcIdx -> sourceHeight
+                                else -> 0f
+                            }
+                        } else {
+                            0f
+                        }
 
-                            Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .zIndex(if (isDragging) 1f else 0f)
-                                    .graphicsLayer {
-                                        translationY = if (isDragging) dragOffsetY else 0f
-                                        shadowElevation = if (isDragging) 8.dp.toPx() else 0f
-                                    }
-                                    .pointerInput(card) {
-                                        detectDragGesturesAfterLongPress(
-                                            onDragStart = {
-                                                draggedIndex = currentIndexState
-                                                dragOffsetY = 0f
-                                            },
-                                            onDrag = { change, dragAmount ->
-                                                change.consume()
-                                                dragOffsetY += dragAmount.y
-                                                var activeIdx = draggedIndex ?: return@detectDragGesturesAfterLongPress
-                                                while (dragOffsetY > stepPx && activeIdx < totalCardsState - 1) {
-                                                    activeIdx = moveCard(activeIdx, activeIdx + 1)
-                                                    draggedIndex = activeIdx
-                                                    dragOffsetY -= stepPx
-                                                }
-                                                while (dragOffsetY < -stepPx && activeIdx > 0) {
-                                                    activeIdx = moveCard(activeIdx, activeIdx - 1)
-                                                    draggedIndex = activeIdx
-                                                    dragOffsetY += stepPx
-                                                }
-                                            },
-                                            onDragEnd = {
-                                                draggedIndex = null
-                                                dragOffsetY = 0f
-                                            },
-                                            onDragCancel = {
-                                                draggedIndex = null
-                                                dragOffsetY = 0f
-                                            }
-                                        )
-                                    },
-                                colors = CardDefaults.cardColors(
-                                    containerColor = if (isDragging) {
-                                        MaterialTheme.colorScheme.secondaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceVariant
-                                    }
-                                )
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .zIndex(if (isDraggingThis) 3f else 0f)
+                                .onGloballyPositioned { coordinates ->
+                                    itemHeightsPx[index] = coordinates.size.height.toFloat()
+                                }
+                                .graphicsLayer {
+                                    translationY = if (isDraggingThis) totalDragY else previewShiftY
+                                    shadowElevation = if (isDraggingThis) 12.dp.toPx() else 0f
+                                },
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isDraggingThis) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                }
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.Top
                                 ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(end = 8.dp)
+                                            .pointerInput(card.term, card.meaning) {
+                                                detectDragGestures(
+                                                    onDragStart = {
+                                                        val start = currentIndexState
+                                                        draggingSourceIndex = start
+                                                        draggingTargetIndex = start
+                                                        totalDragY = 0f
+                                                    },
+                                                    onDrag = { change, dragAmount ->
+                                                        change.consume()
+                                                        val start = draggingSourceIndex ?: return@detectDragGestures
+                                                        totalDragY += dragAmount.y
+                                                        draggingTargetIndex = computeTargetIndex(start, totalDragY)
+                                                    },
+                                                    onDragEnd = {
+                                                        val start = draggingSourceIndex
+                                                        val target = draggingTargetIndex
+                                                        if (start != null && target != null && start != target) {
+                                                            reorderCard(start, target)
+                                                        }
+                                                        draggingSourceIndex = null
+                                                        draggingTargetIndex = null
+                                                        totalDragY = 0f
+                                                    },
+                                                    onDragCancel = {
+                                                        draggingSourceIndex = null
+                                                        draggingTargetIndex = null
+                                                        totalDragY = 0f
+                                                    }
+                                                )
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        contentAlignment = Alignment.Center
                                     ) {
                                         Text(
-                                            text = "≡ ${index + 1}. ${card.term}",
-                                            style = MaterialTheme.typography.titleMedium,
+                                            text = "≡",
+                                            style = MaterialTheme.typography.titleLarge,
                                             fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text(
-                                            text = "[${card.statusSummaryLabel()}]",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold
+                                            color = if (isDraggingThis) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
                                         )
                                     }
+
+                                    Spacer(modifier = Modifier.width(2.dp))
 
                                     Text(
-                                        text = card.meaning,
-                                        style = MaterialTheme.typography.bodyMedium
+                                        text = "${index + 1}. ${card.term}",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 8.dp)
                                     )
+                                    Text(
+                                        text = "[${card.statusSummaryLabel()}]",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
 
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row {
-                                            TextButton(
-                                                onClick = { moveCard(index, index - 1) },
-                                                enabled = index > 0
-                                            ) {
-                                                Text("↑")
-                                            }
-                                            TextButton(
-                                                onClick = { moveCard(index, index + 1) },
-                                                enabled = index < allCards.lastIndex
-                                            ) {
-                                                Text("↓")
-                                            }
-                                        }
-                                        Row {
-                                            TextButton(onClick = { editingCardIndex = index }) {
-                                                Text("変更")
-                                            }
-                                            TextButton(onClick = { deletingCardIndex = index }) {
-                                                Text("削除", color = MaterialTheme.colorScheme.error)
-                                            }
-                                        }
+                                Text(
+                                    text = card.meaning,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    TextButton(onClick = { editingCardIndex = index }) {
+                                        Text("変更")
+                                    }
+                                    TextButton(onClick = { deletingCardIndex = index }) {
+                                        Text("削除", color = MaterialTheme.colorScheme.error)
                                     }
                                 }
                             }
@@ -999,7 +1691,7 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
             Column(
                 modifier = modifier
                     .fillMaxSize()
-                    .padding(20.dp),
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.SpaceBetween,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -1008,8 +1700,14 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TextButton(onClick = { currentScreen = AppScreen.DeckDetail }) {
-                        Text("← ファイル画面")
+                    OutlinedButton(
+                        onClick = { currentScreen = AppScreen.DeckDetail },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "↩ ファイル画面",
+                            style = MaterialTheme.typography.labelLarge
+                        )
                     }
                     Text(
                         text = if (isFinished || sessionCards.isEmpty()) {
@@ -1027,6 +1725,9 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
 
                 if (sessionCards.isEmpty()) {
                     Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
@@ -1041,7 +1742,7 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         Button(onClick = { currentScreen = AppScreen.DeckDetail }) {
-                            Text("ファイル画面へ戻る")
+                            Text("↩ ファイル画面へ戻る")
                         }
                     }
                 } else if (isFinished || currentCard == null) {
@@ -1049,82 +1750,212 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
                     val unlearnedCount = allCards.count { CardStatus.UNLEARNED in it.effectiveStatuses() }
                     val weakCount = allCards.count { CardStatus.WEAK in it.effectiveStatuses() }
 
+                    fun finishCountFor(status: CardStatus): Int = when (status) {
+                        CardStatus.LEARNED -> learnedCount
+                        CardStatus.UNLEARNED -> unlearnedCount
+                        CardStatus.WEAK -> weakCount
+                    }
+
+                    val reviewMatchedCount = if (finishReviewStatuses.isEmpty()) {
+                        0
+                    } else {
+                        allCards.count { it.matchesFilter(finishReviewStatuses) }
+                    }
+                    val reviewLabel = if (finishReviewStatuses.isEmpty()) {
+                        "未選択"
+                    } else {
+                        finishReviewStatuses.joinToString("・") { it.label }
+                    }
+
                     Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
+                        Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = "1周おつかれさまでした！",
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold
                         )
-                        Spacer(modifier = Modifier.height(12.dp))
                         Text(
                             text = "定着: ${learnedCount} / 未定着: ${unlearnedCount} / 要復習: ${weakCount}",
                             style = MaterialTheme.typography.titleMedium
                         )
-                        Spacer(modifier = Modifier.height(24.dp))
-                        Button(onClick = { restartCurrentStudy() }) {
+
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "ステータスを選んで復習（複数選択可）:",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    CardStatus.entries.forEach { status ->
+                                        val isSelected = status in finishReviewStatuses
+                                        FilterChip(
+                                            selected = isSelected,
+                                            onClick = {
+                                                finishReviewStatuses = if (isSelected) {
+                                                    finishReviewStatuses - status
+                                                } else {
+                                                    finishReviewStatuses + status
+                                                }
+                                            },
+                                            label = { Text("${status.label}（${finishCountFor(status)}）") },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                                Button(
+                                    onClick = {
+                                        selectedStatuses = finishReviewStatuses
+                                        startStudy(
+                                            allCardsMode = false,
+                                            statuses = finishReviewStatuses,
+                                            order = selectedOrder
+                                        )
+                                    },
+                                    enabled = finishReviewStatuses.isNotEmpty() && reviewMatchedCount > 0,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                ) {
+                                    Text("${reviewLabel}を復習（${reviewMatchedCount}）")
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = { restartCurrentStudy() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
                             Text("もう一度このセットを解く")
                         }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        TextButton(onClick = { currentScreen = AppScreen.DeckDetail }) {
-                            Text("ファイル画面へ戻る")
+
+                        OutlinedButton(
+                            onClick = { currentScreen = AppScreen.DeckDetail },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("↩ ファイル画面へ戻る")
                         }
                     }
                 } else {
                     val cardStatusSet = currentCard.effectiveStatuses()
+                    val hasMemo = !sessionMemos[safeIndex].isNullOrBlank()
+                    val cardContentScrollState = rememberScrollState(initial = 0)
 
-                    Card(
+                    LaunchedEffect(safeIndex, isAnswerShown) {
+                        cardContentScrollState.scrollTo(0)
+                    }
+
+                    Column(
                         modifier = Modifier
+                            .weight(1f)
                             .fillMaxWidth()
-                            .height(250.dp)
-                            .clickable {
-                                if (!isAnswerShown) {
-                                    isAnswerShown = true
-                                }
-                            },
-                        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
+                            .padding(vertical = 8.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Box(
+                        Row(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .padding(24.dp),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            OutlinedButton(
+                                onClick = { editingStudyCard = currentCard },
+                                modifier = Modifier.height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                            ) {
                                 Text(
-                                    text = "ステータス: ${currentCard.statusSummaryLabel()}",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = if (isAnswerShown) {
-                                        "単語＋意味（ステータス選択後に「次の問題へ」）"
-                                    } else {
-                                        "単語（タップで意味を表示）"
-                                    },
+                                    text = "編集",
                                     style = MaterialTheme.typography.labelMedium
                                 )
-                                Spacer(modifier = Modifier.height(16.dp))
+                            }
+                            OutlinedButton(
+                                onClick = { memoDialogIndex = safeIndex },
+                                modifier = Modifier.height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                            ) {
+                                Text(
+                                    text = if (hasMemo) "✓ メモ" else "メモ",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false)
+                                .heightIn(min = 180.dp)
+                                .clickable {
+                                    if (!isAnswerShown) {
+                                        isAnswerShown = true
+                                    }
+                                },
+                            elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(cardContentScrollState)
+                                    .padding(horizontal = 20.dp, vertical = 18.dp),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = "[${currentCard.statusSummaryLabel()}]",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+
+                                Spacer(modifier = Modifier.height(12.dp))
+
                                 Text(
                                     text = currentCard.term,
-                                    style = MaterialTheme.typography.headlineMedium,
+                                    style = MaterialTheme.typography.titleLarge.copy(
+                                        fontSize = 18.sp,
+                                        lineHeight = 26.sp
+                                    ),
                                     fontWeight = FontWeight.Bold,
                                     textAlign = TextAlign.Center
                                 )
+
                                 if (isAnswerShown) {
+                                    Spacer(modifier = Modifier.height(14.dp))
+                                    HorizontalDivider(modifier = Modifier.padding(horizontal = 12.dp))
                                     Spacer(modifier = Modifier.height(14.dp))
                                     Text(
                                         text = currentCard.meaning,
-                                        style = MaterialTheme.typography.bodyLarge,
+                                        style = MaterialTheme.typography.bodyLarge.copy(
+                                            fontSize = 15.sp,
+                                            lineHeight = 23.sp
+                                        ),
                                         textAlign = TextAlign.Center
                                     )
                                 }
                             }
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(8.dp))
 
                     if (isAnswerShown) {
                         Column(
@@ -1164,23 +1995,51 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
                                 }
                             }
 
-                            Button(
-                                onClick = { moveToNextStudyCard() },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(52.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("次の問題へ")
+                                OutlinedButton(
+                                    onClick = { moveToPreviousStudyCard() },
+                                    enabled = safeIndex > 0,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(52.dp)
+                                ) {
+                                    Text("前の問題へ")
+                                }
+                                Button(
+                                    onClick = { moveToNextStudyCard() },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(52.dp)
+                                ) {
+                                    Text("次の問題へ")
+                                }
                             }
                         }
                     } else {
-                        Button(
-                            onClick = { isAnswerShown = true },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(52.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("意味を表示")
+                            OutlinedButton(
+                                onClick = { moveToPreviousStudyCard() },
+                                enabled = safeIndex > 0,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(52.dp)
+                            ) {
+                                Text("前の問題へ")
+                            }
+                            Button(
+                                onClick = { isAnswerShown = true },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(52.dp)
+                            ) {
+                                Text("意味を表示")
+                            }
                         }
                     }
                 }
@@ -1190,13 +2049,86 @@ fun FlashCardApp(modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun StudyMemoDialog(
+    card: FlashCard,
+    isAnswerShown: Boolean,
+    initialMemo: String,
+    onDismiss: () -> Unit,
+    onSave: (memo: String) -> Unit
+) {
+    var memoInput by remember(card.term, initialMemo) {
+        mutableStateOf(initialMemo.take(MAX_MEMO_LENGTH))
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("メモ（${card.term}）") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (isAnswerShown) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "意味・解説",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = card.meaning,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = memoInput,
+                    onValueChange = { rawInput ->
+                        if (rawInput.length <= MAX_MEMO_LENGTH) {
+                            memoInput = rawInput
+                        }
+                    },
+                    label = { Text("メモ（最大${MAX_MEMO_LENGTH}文字）") },
+                    supportingText = {
+                        Text("${memoInput.length} / ${MAX_MEMO_LENGTH}文字")
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(memoInput) }) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("キャンセル")
+            }
+        }
+    )
+}
+
+@Composable
 private fun DeckFileEditDialog(
     deck: DeckFile,
     onDismiss: () -> Unit,
     onSaveTitle: (newTitle: String) -> Unit,
     onDeleteDeck: () -> Unit
 ) {
-    var titleInput by remember(deck.fileName, deck.title) { mutableStateOf(deck.title) }
+    var titleInput by remember(deck.fileName, deck.title) {
+        mutableStateOf(deck.title.take(MAX_FILE_NAME_LENGTH))
+    }
     var isError by remember { mutableStateOf(false) }
 
     AlertDialog(
@@ -1204,16 +2136,24 @@ private fun DeckFileEditDialog(
         title = { Text("ファイルの編集") },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 OutlinedTextField(
                     value = titleInput,
-                    onValueChange = {
-                        titleInput = it
-                        isError = false
+                    onValueChange = { rawInput ->
+                        val filtered = rawInput.replace("\n", "")
+                        if (filtered.length <= MAX_FILE_NAME_LENGTH) {
+                            titleInput = filtered
+                            isError = false
+                        }
                     },
-                    label = { Text("ファイル名") },
+                    label = { Text("ファイル名（最大${MAX_FILE_NAME_LENGTH}文字）") },
+                    supportingText = {
+                        Text("${titleInput.length} / ${MAX_FILE_NAME_LENGTH}文字")
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1234,10 +2174,11 @@ private fun DeckFileEditDialog(
                     }
                     Button(
                         onClick = {
-                            if (titleInput.isBlank()) {
+                            val trimmed = titleInput.trim()
+                            if (trimmed.isEmpty() || trimmed.length > MAX_FILE_NAME_LENGTH) {
                                 isError = true
                             } else {
-                                onSaveTitle(titleInput)
+                                onSaveTitle(trimmed)
                             }
                         }
                     ) {
@@ -1267,14 +2208,23 @@ private fun CreateDeckDialog(
         onDismissRequest = onDismiss,
         title = { Text("新規単語帳ファイルを作成") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 OutlinedTextField(
                     value = title,
-                    onValueChange = {
-                        title = it
-                        isError = false
+                    onValueChange = { rawInput ->
+                        val filtered = rawInput.replace("\n", "")
+                        if (filtered.length <= MAX_FILE_NAME_LENGTH) {
+                            title = filtered
+                            isError = false
+                        }
                     },
-                    label = { Text("単語帳名を入力") },
+                    label = { Text("単語帳名（最大${MAX_FILE_NAME_LENGTH}文字）") },
+                    supportingText = {
+                        Text("${title.length} / ${MAX_FILE_NAME_LENGTH}文字")
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1290,10 +2240,11 @@ private fun CreateDeckDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (title.isBlank()) {
+                    val trimmed = title.trim()
+                    if (trimmed.isEmpty() || trimmed.length > MAX_FILE_NAME_LENGTH) {
                         isError = true
                     } else {
-                        onCreate(title)
+                        onCreate(trimmed)
                     }
                 }
             ) {
@@ -1322,24 +2273,38 @@ private fun AddCardDialog(
         onDismissRequest = onDismiss,
         title = { Text("単語を追加（$deckTitle）") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 OutlinedTextField(
                     value = term,
-                    onValueChange = {
-                        term = it
-                        isError = false
+                    onValueChange = { rawInput ->
+                        val filtered = rawInput.replace("\n", "")
+                        if (filtered.length <= MAX_WORD_LENGTH) {
+                            term = filtered
+                            isError = false
+                        }
                     },
-                    label = { Text("用語") },
+                    label = { Text("用語（最大${MAX_WORD_LENGTH}文字）") },
+                    supportingText = {
+                        Text("${term.length} / ${MAX_WORD_LENGTH}文字")
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = meaning,
-                    onValueChange = {
-                        meaning = it
-                        isError = false
+                    onValueChange = { rawInput ->
+                        if (rawInput.length <= MAX_MEANING_LENGTH) {
+                            meaning = rawInput
+                            isError = false
+                        }
                     },
-                    label = { Text("意味・解説") },
+                    label = { Text("意味・解説（最大${MAX_MEANING_LENGTH}文字）") },
+                    supportingText = {
+                        Text("${meaning.length} / ${MAX_MEANING_LENGTH}文字")
+                    },
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (isError) {
@@ -1354,10 +2319,17 @@ private fun AddCardDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (term.isBlank() || meaning.isBlank()) {
+                    val trimmedTerm = term.trim()
+                    val trimmedMeaning = meaning.trim()
+                    if (
+                        trimmedTerm.isEmpty() ||
+                        trimmedMeaning.isEmpty() ||
+                        trimmedTerm.length > MAX_WORD_LENGTH ||
+                        trimmedMeaning.length > MAX_MEANING_LENGTH
+                    ) {
                         isError = true
                     } else {
-                        onAdd(term, meaning)
+                        onAdd(trimmedTerm, trimmedMeaning)
                     }
                 }
             ) {
@@ -1380,10 +2352,11 @@ private fun EditCardDialog(
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onDismiss: () -> Unit,
-    onSave: (term: String, meaning: String, statusSet: Set<CardStatus>) -> Unit
+    onSave: (term: String, meaning: String, statusSet: Set<CardStatus>) -> Unit,
+    showReorderButtons: Boolean = true
 ) {
-    var term by remember { mutableStateOf(initialCard.term) }
-    var meaning by remember { mutableStateOf(initialCard.meaning) }
+    var term by remember { mutableStateOf(initialCard.term.take(MAX_WORD_LENGTH)) }
+    var meaning by remember { mutableStateOf(initialCard.meaning.take(MAX_MEANING_LENGTH)) }
     var statusSet by remember { mutableStateOf(initialCard.effectiveStatuses()) }
     var isError by remember { mutableStateOf(false) }
 
@@ -1391,24 +2364,38 @@ private fun EditCardDialog(
         onDismissRequest = onDismiss,
         title = { Text("単語を変更（${currentIndex + 1} / ${totalCount}番目）") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 OutlinedTextField(
                     value = term,
-                    onValueChange = {
-                        term = it
-                        isError = false
+                    onValueChange = { rawInput ->
+                        val filtered = rawInput.replace("\n", "")
+                        if (filtered.length <= MAX_WORD_LENGTH) {
+                            term = filtered
+                            isError = false
+                        }
                     },
-                    label = { Text("用語") },
+                    label = { Text("用語（最大${MAX_WORD_LENGTH}文字）") },
+                    supportingText = {
+                        Text("${term.length} / ${MAX_WORD_LENGTH}文字")
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = meaning,
-                    onValueChange = {
-                        meaning = it
-                        isError = false
+                    onValueChange = { rawInput ->
+                        if (rawInput.length <= MAX_MEANING_LENGTH) {
+                            meaning = rawInput
+                            isError = false
+                        }
                     },
-                    label = { Text("意味・解説") },
+                    label = { Text("意味・解説（最大${MAX_MEANING_LENGTH}文字）") },
+                    supportingText = {
+                        Text("${meaning.length} / ${MAX_MEANING_LENGTH}文字")
+                    },
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(
@@ -1431,28 +2418,30 @@ private fun EditCardDialog(
                         )
                     }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "順番:",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                    OutlinedButton(
-                        onClick = onMoveUp,
-                        enabled = currentIndex > 0,
-                        modifier = Modifier.weight(1f)
+                if (showReorderButtons) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("↑ 上へ")
-                    }
-                    OutlinedButton(
-                        onClick = onMoveDown,
-                        enabled = currentIndex < totalCount - 1,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("↓ 下へ")
+                        Text(
+                            text = "順番:",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        OutlinedButton(
+                            onClick = onMoveUp,
+                            enabled = currentIndex > 0,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("↑ 上へ")
+                        }
+                        OutlinedButton(
+                            onClick = onMoveDown,
+                            enabled = currentIndex < totalCount - 1,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("↓ 下へ")
+                        }
                     }
                 }
                 if (isError) {
@@ -1467,10 +2456,17 @@ private fun EditCardDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (term.isBlank() || meaning.isBlank()) {
+                    val trimmedTerm = term.trim()
+                    val trimmedMeaning = meaning.trim()
+                    if (
+                        trimmedTerm.isEmpty() ||
+                        trimmedMeaning.isEmpty() ||
+                        trimmedTerm.length > MAX_WORD_LENGTH ||
+                        trimmedMeaning.length > MAX_MEANING_LENGTH
+                    ) {
                         isError = true
                     } else {
-                        onSave(term, meaning, statusSet)
+                        onSave(trimmedTerm, trimmedMeaning, statusSet)
                     }
                 }
             ) {
